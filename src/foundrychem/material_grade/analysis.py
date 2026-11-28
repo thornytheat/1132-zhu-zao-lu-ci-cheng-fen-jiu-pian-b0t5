@@ -30,7 +30,12 @@ def material_balance(tickets, at_day):
         mass=fsum(row.mass_kg for row in rows)
         totals.append(dict(heat=heat,grade=grades.pop(),mass_kg=mass,parts=len(rows),
                            reclaim_ratio=fsum(row.mass_kg*row.reclaim_ratio for row in rows)/mass,
-                           melt_temp=fsum(row.mass_kg*row.melt_temp for row in rows)/mass,blocked=heat in blocking))
+                           melt_temp=fsum(row.mass_kg*row.melt_temp for row in rows)/mass,
+                           melt_temps=tuple(sorted({row.melt_temp for row in rows})),
+                           melt_readings=tuple(dict(trace=row.trace,temp=row.melt_temp,mass_kg=row.mass_kg,
+                                                    received=row.received)
+                                               for row in sorted(rows,key=lambda row:(row.melt_temp,row.trace))),
+                           blocked=heat in blocking))
     return totals,ignored
 
 

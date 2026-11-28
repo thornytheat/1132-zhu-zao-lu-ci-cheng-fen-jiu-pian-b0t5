@@ -3,7 +3,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .contracts import CorrectionBatch, RecordError, Rejection
-from .analysis import bench_units, correction_plan
+from .analysis import (DOSING_STATES, NO_COMMON, OUT_OF_SUPPORT, bench_units, common_bench_units,
+                       dose_units, correction_plan, heat_disposition, temperature_consistency)
 
 
 @dataclass(frozen=True, slots=True)

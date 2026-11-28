@@ -1,7 +1,9 @@
 from hashlib import sha256
+from math import fsum
 from pathlib import Path
 from json import loads
 
+from .charge_correction.contracts import CorrectionBatch
 from .ladle_assays import service as assays
 from .material_grade import service as materials
 from .chemistry_residuals import service as prediction
@@ -69,6 +71,8 @@ def run(capacity: int | None = None) -> dict:
     prior_check=prediction.control_variance(saved_trials)
     fit_records=[]
     tolerance_records=[]
+    per_element={}
+    heat_flags={}
     requirements=next(iter(config["grade_bounds"].values())).keys()
     missing=assays.coverage(measurements,requirements)
     for sample in measurements:
@@ -78,18 +82,53 @@ def run(capacity: int | None = None) -> dict:
             continue
         grade=material["grade"]
         fit, errors=estimates[grade,element]
-        drift,distance=prediction.residual(fit,prediction.features(material["reclaim_ratio"],material["mass_kg"],material["melt_temp"]))
-        value=max(0.0,sample["pre_pct"]+drift)
+        readings=material.get("melt_temps") or (material["melt_temp"],)
         lower,upper=expected[grade,element]
-        element_spec=limits.ElementLimit.parse(dict(element=element,grade=grade,low=lower,high=upper,predicted=value,
-                                 shift=sample["spread"]/2,distance=distance,minimum_validation=config["required_support"]))
-        decision=limits.check_band(element_spec,errors,support_distance=config["distance_limit"])
-        state=lab_stops.get((heat,element)) or ("关联成分化验不完整" if missing.get(heat) else decision["state"])
-        lookup[heat,element]=dict(pre_pct=round(sample["pre_pct"],5), predicted=round(value,5), low=decision["low"],high=decision["high"])
-        work.append(dict(heat=heat,element=element,grade=grade,state=state,deficit=decision["deficit"],space=decision["space"],
-                         mass_kg=material["mass_kg"],priority=decision["risk"]))
-        fit_records.append(dict(炉次=heat,元素=element,模型样本=fit.examples,终检估算=round(value,4),置信距离=round(distance,3),历史偏移=round(drift,4)))
-        tolerance_records.append(dict(炉次=heat,支持样本=errors.support,**decision))
+        variants=[]
+        values=[]
+        for temp in readings:
+            drift,distance=prediction.residual(fit,prediction.features(material["reclaim_ratio"],material["mass_kg"],temp))
+            value=max(0.0,sample["pre_pct"]+drift)
+            element_spec=limits.ElementLimit.parse(dict(element=element,grade=grade,low=lower,high=upper,predicted=value,
+                                     shift=sample["spread"]/2,distance=distance,minimum_validation=config["required_support"]))
+            decision=limits.check_band(element_spec,errors,support_distance=config["distance_limit"])
+            variants.append(dict(temp=temp,value=value,decision=decision))
+            values.append(value)
+            fit_records.append(dict(炉次=heat,元素=element,测温读数=temp,模型样本=fit.examples,
+                                    终检估算=round(value,4),置信距离=round(distance,3),历史偏移=round(drift,4)))
+            tolerance_records.append(dict(炉次=heat,元素=element,测温读数=temp,支持样本=errors.support,**decision))
+        low=min(item["decision"]["low"] for item in variants)
+        high=max(item["decision"]["high"] for item in variants)
+        deficit=max(item["decision"]["deficit"] for item in variants)
+        space=min(item["decision"]["space"] for item in variants)
+        risk=max(item["decision"]["risk"] for item in variants)
+        predicted=fsum(values)/len(values)
+        rules=config["scale"].get(element)
+        if rules:
+            merged=dosing.temperature_consistency(
+                [CorrectionBatch(heat,element,grade,item["decision"]["state"],item["decision"]["deficit"],
+                                 item["decision"]["space"],material["mass_kg"],item["decision"]["risk"])
+                 for item in variants],rules)
+        else:
+            merged=dict(state=variants[0]["decision"]["state"],deficit=deficit,space=space)
+        base=lab_stops.get((heat,element)) or ("关联成分化验不完整" if missing.get(heat) else merged["state"])
+        lookup[heat,element]=dict(pre_pct=round(sample["pre_pct"],5),predicted=round(predicted,5),
+                                  estimate_low=round(min(values),4),estimate_high=round(max(values),4),
+                                  low=round(low,5),high=round(high,5),melt_temps=list(readings))
+        per_element[heat,element]=dict(heat=heat,element=element,grade=grade,state=base,deficit=deficit,
+                                       space=space,mass_kg=material["mass_kg"],priority=risk,
+                                       out_of_support=any(item["decision"]["state"]=="历史工况外复验" for item in variants),
+                                       no_common=merged["state"]=="测温不一致无共同用量")
+        flags=heat_flags.setdefault(heat,dict(out_of_support=False,no_common=False))
+        flags["out_of_support"]=flags["out_of_support"] or per_element[heat,element]["out_of_support"]
+        flags["no_common"]=flags["no_common"] or per_element[heat,element]["no_common"]
+    for (heat,element),info in per_element.items():
+        state=dosing.heat_disposition(info["state"],out_of_support=heat_flags[heat]["out_of_support"],
+                                      no_common=heat_flags[heat]["no_common"])
+        work.append(dict(heat=heat,element=element,grade=info["grade"],state=state,
+                         deficit=info["deficit"] if state=="成分下界偏低" else 0,
+                         space=info["space"] if state=="成分下界偏低" else 0,
+                         mass_kg=info["mass_kg"],priority=info["priority"]))
     formal=dosing.inspect(work)
     verdict, used=dosing.correction_plan(formal.records,config["scale"],total_allowance)
     planned={(row["heat"],row["element"]) for row in verdict}
@@ -102,9 +141,12 @@ def run(capacity: int | None = None) -> dict:
     handover, unlinked=finishing.status_by_element(expected,verdict,final)
     readiness=finishing.handover_totals(handover)
     rows=[dict(line,**lookup.get((line["heat"],line["element"]),{})) for line in sorted(verdict,key=lambda row:(row["heat"],row["element"]))]
+    temperature_snapshot={heat:list(material.get("melt_temps") or (material["melt_temp"],))
+                          for heat,material in sorted(by_heat.items())}
     return {"metrics":{"可交割炉次":readiness["交割通过"],"复验预留单位":sum(used.values()),"待交割炉次":readiness["总炉次"]-readiness["交割通过"],"有效化验组":len(measurements)},
-            "columns":{"heat":"炉次","grade":"牌号","element":"合金元素","pre_pct":"炉前测值（%）","predicted":"估计终检（%）","low":"区间下界","high":"区间上界","approved_units":"预留台架单位","reason":"处置"},
+            "columns":{"heat":"炉次","grade":"牌号","element":"合金元素","melt_temps":"测温读数","pre_pct":"炉前测值（%）","predicted":"估计终检（%）","estimate_low":"估算下界","estimate_high":"估算上界","low":"区间下界","high":"区间上界","approved_units":"预留台架单位","reason":"处置"},
             "rows":rows,"series":[dict(label=line["heat"]+"/"+line["element"],value=line["predicted"]) for line in rows if "predicted" in line][:16],
+            "temperature_snapshot":temperature_snapshot,
             "stages":[workstep("化验记录",f"{len(measurements)} 组双化验可用，排除 {len(bad_lab)+len(input_assays.rejected)} 条",measurements+bad_lab+[record.evidence() for record in lab_reviews]),
                       workstep("料批追踪",f"确认 {len(material_index)} 炉称重单",list(by_heat.values())+bad_material+approved_certificates+certificate_alerts+certificate_errors+cert_totals),
                       workstep("残差识别",f"独立拟合 {len(estimates)} 个牌号元素组合",fit_records+prior_check+skipped_trials),
@@ -112,4 +154,5 @@ def run(capacity: int | None = None) -> dict:
                       workstep("称料纠偏",f"台架预留 {sum(used.values())}，当班额度 {total_allowance}",rows),
                       workstep("炉前交割",f"全部成分通过 {readiness['交割通过']} 炉",final+[item.evidence() for item in handover]+unlinked)],
             "readiness":readiness,"archive_replay":[item.evidence() for item in saved_trials],
-            "audit_id":finishing.proof_signature({**config,"selected_cap":total_allowance},[part[1] for part in batches],final)}
+            "audit_id":finishing.proof_signature({**config,"selected_cap":total_allowance,"melt_temps":temperature_snapshot},
+                                                  [part[1] for part in batches],final)}
